@@ -2,19 +2,25 @@
 from __future__ import annotations
 import asyncio
 import json
+from fastapi import Response  # 第 181 处自曝后补：页面禁缓存（jarvis 起的窗口被 Chrome 启发式缓存喂旧版，第 1/4/5/6 条的前端改动进不去）
 import threading
 import time
 from pathlib import Path
 
 import uvicorn
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request
+from starlette.websockets import WebSocketDisconnected
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
 
 from jarvis.tts import speak_streamed, stop_speaking, is_speaking
+from jarvis import services as svc
 
 _STATIC_DIR = Path(__file__).parent / "static"
 
 app = FastAPI(title="Jarvis")
+# 顶栏三页共用一份（design v3.2 §3-5）：`/static/tabs.css` + `/static/tabs.js`。
+app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
 _clients: list[WebSocket] = []
 _loop: asyncio.AbstractEventLoop | None = None
 
@@ -25,7 +31,9 @@ _loop: asyncio.AbstractEventLoop | None = None
 async def _capture_loop():
     global _loop
     _loop = asyncio.get_running_loop()
-    print("[Web] Event loop captured — WebSocket broadcast ready.")
+    svc.jlog("[Web] Event loop captured — WebSocket broadcast ready.")  # 第 2 条：不往控制台刷
+    asyncio.create_task(_monitor_loop())
+    asyncio.create_task(_log_flush_loop())  # 第 5 条（13:48）：日志即时推送，100 ms 节流合并
 
 
 # ─── Thread-safe broadcast ───
@@ -47,14 +55,14 @@ async def _async_broadcast(event: dict) -> None:
     for ws in list(_clients):
         try:
             await ws.send_text(data)
-        except Exception:
+        except Exception as e2:
             if ws in _clients:
                 _clients.remove(ws)
 
 
 @app.get("/", response_class=HTMLResponse)
 async def index():
-    return HTMLResponse((_STATIC_DIR / "index.html").read_text(encoding="utf-8"))
+    return HTMLResponse((_STATIC_DIR / "index.html").read_text(encoding="utf-8"), headers=_NO_STORE)
 
 
 @app.get("/favicon.ico", response_class=FileResponse)
@@ -230,16 +238,28 @@ def _split_hostport(url: str) -> tuple[str, int]:
     return (p.hostname or "", int(port))
 
 
+_probe_cache: dict = {}
+
+
 def _tcp_probe(host: str, port: int, timeout: float = 0.8) -> bool:
     """True when something is listening on host:port (loopback probes are cheap)."""
     if not host or port <= 0:
         return False
+    key = (host, port)
+    hit = _probe_cache.get(key)
+    # 节拍实测 1.8 s/拍（第 120 处自曝后量得），掉线探针每次要等 0.8 s；同一秒内共用一次结果。
+    if hit and time.time() - hit[0] < 1.0:
+        return hit[1]
     import socket
+    # 第 121 处自曝：原先在 try 里直返 True/False，TTL 缓存写不进去（缓存形同虚设）。
+    ok = False
     try:
         with socket.create_connection((host, port), timeout=timeout):
-            return True
+            ok = True
     except Exception:
-        return False
+        ok = False
+    _probe_cache[key] = (time.time(), ok)
+    return ok
 
 
 def _health_snapshot() -> dict:
@@ -334,6 +354,141 @@ async def api_health():
 # ─── WebSocket ───
 
 
+# ─── Monitor（design v3.1 §3/§4/§5，Q30 的 G/F/A/B/C/E 块）───
+
+_mon_state: dict = {}      # ws -> {"interval": int, "cursor": {name: int}}
+_mon_interval = 5          # 全局节拍 = 各客户端的最小间隔
+
+
+@app.get("/about", response_class=FileResponse)
+async def about():
+    """about（相关页面）：只写已实现的事实，不写没实现过的功能（design v3.2 §3-5）。"""
+    return FileResponse(_STATIC_DIR / "about.html", headers=_NO_STORE)
+
+
+
+# 第 181 处自曝（坐实）：jarvis 起的窗口拿到的是 Chrome 启发式缓存里的旧页 —— `FileResponse`
+# 不发缓存头，前端改动（样式/滚动/200 行上限/每拍一次赋值）在真会话里不生效。这里显式 no-store。
+_NO_STORE = {"Cache-Control": "no-store, must-revalidated", "Pragma": "no-cache"}
+
+@app.get("/monitor", response_class=FileResponse)
+async def monitor_page():
+    """独立页 /monitor（Q30-2 选定，1080p 起）。"""
+    return FileResponse(_STATIC_DIR / "monitor.html", headers=_NO_STORE)
+
+
+@app.get("/api/monitor_logs")
+async def api_monitor_logs(name: str = "monitor", since: int = 0):
+    """只读取证口：把 Monitor 日志环（含推送循环的异常）暴露出来。第 136-137 处自曝后加。"""
+    part, new = svc.logs_since(name, since)
+    return JSONResponse({"name": name, "lines": part, "cursor": new})
+
+
+@app.get("/api/monitor")
+async def api_monitor():
+    snap = await asyncio.to_thread(svc.snapshot)
+    # B 块四灯在快照里也要有（轮 1 自曝：只有 WS 推送带，/api/monitor 空）
+    snap["lamps"] = await asyncio.to_thread(_health_snapshot)
+    snap["clients"] = len(_mon_state)
+    # 第 155 处取证：服务端有客户端、无发送失败，页面收不到 —— 把每个客户端的现场摆出来。
+    snap["client_info"] = [{"iv": v["interval"], "cur": len(v["cursor"]), "id": id(ws)} for ws, v in _mon_state.items()]
+    return JSONResponse(snap)
+
+
+@app.post("/api/service/stop")
+async def api_service_stop(req: Request):
+    """关闭按钮只认 jarvis 自起的 pid（design §5）；外部 pid 拒绝并回显 taskkill 真实输出。"""
+    body = await req.json()
+    name = str(body.get("name", ""));
+    pid = int(body.get("pid", 0));
+    out = svc.stop_service(name, pid)
+    return JSONResponse({"name": name, "pid": pid, "result": out,
+                           "refused": out.startswith("拒绝")})
+
+
+def _batch_lines(st: dict) -> list:
+    """逐客户端取新日志（游标推进），每轮最多 20 行。第 2 条（11:48）：加爱莉希雅自己的日志环。"""
+    batch = []
+    for name in list(svc.SERVICES) + ["jarvis"]:
+        part, new = svc.logs_since(name, st["cursor"].get(name, 0))
+        st["cursor"][name] = new
+        if part:
+            batch.append([name, part])
+    return batch
+
+
+async def _log_flush_loop():
+    """第 5 条（照你 13:48 逐字「log推送似乎有点慢，不能通过ws实时推送吗」）：100 ms 节流的即时推送。
+    只发日志增量（type:"logchunk"），不重发整份快照 —— 快照照旧每拍 1 s（采样含 netstat/探针，每 100 ms
+    做一次会白烧 CPU，写进 design §7）。游标与逐客户端隔离沿用同一条口径，所以即时推送与 1 s 拍
+    不会重复发同一行。量出延迟与消耗后再决定留不留（tests 批次）。"""
+    while True:
+        try:
+            await asyncio.sleep(0.1)
+            if not _mon_state:
+                continue
+            for ws in list(_mon_state.keys()):
+                st = _mon_state.get(ws)
+                if st is None:
+                    continue
+                try:
+                    batch = _batch_lines(st)
+                    if not batch:
+                        continue
+                    await ws.send_text(json.dumps({"type": "logchunk", "logs": batch}))
+                    globals()["_rt_sends"] = globals().get("_rt_sends", 0) + 1
+                except Exception as e3:
+                    svc._log("monitor", "实时推送发送失败: " + repr(e3) + " client_state=" + str(getattr(ws, "client_state", None)))
+                    if getattr(ws, "client_state", None) == 2:
+                        _mon_state.pop(ws, None)
+        except Exception as e4:
+            svc._log("monitor", "实时推送循环异常: " + repr(e4))
+            await asyncio.sleep(1)
+
+async def _monitor_loop():
+    """服务端采样与推送同一节拍（Q30-3：最低 1 s）；日志每轮最多 20 行。"""
+    while True:
+        try:
+            t0 = time.time()
+            if not _mon_state:
+                # 没有监控客户端时也要 sleep：旧写法 `continue` 空转，白烧 CPU（第 104 处自曝一并修）
+                await asyncio.sleep(1)
+                continue
+            snap = await asyncio.to_thread(svc.snapshot)
+            # B 块四灯（唤醒/语音识别/LLM/TTS）复用现成的 /api/health 探针，不新写
+            snap["lamps"] = await asyncio.to_thread(_health_snapshot)
+            for ws in list(_mon_state.keys()):
+                st = _mon_state.get(ws)
+                if st is None:
+                    continue
+                # 第 156-158 处：逐客户端隔离 —— 一个客户端处理/发送失败不饿死后面的（第 156 处实测我的客户端 cur 永远 0）；
+                # 每 10 拍记谁被处理，好看清「谁在收、谁被跳过」。
+                beat = globals().get("_mon_beat", 0) + 1
+                globals()["_mon_beat"] = beat
+                if beat % 10 == 1:
+                    svc._log("monitor", "处理客户端 id=" + str(id(ws)) + " iv=" + str(st["interval"]) + " cur=" + str(len(st["cursor"])))
+                try:
+                    batch = _batch_lines(st)
+                    payload = {"type": "monitor", "data": snap, "logs": batch}
+                    await ws.send_text(json.dumps(payload))
+                except Exception as e2:
+                    # 第 119 处 + 第 158 处自曝：原先 send 失败就 pop 客户端；改成落环 + 只在真断开时摘。
+                    # 第 158 处的真 bug：原先 `except Exception:` 没有 as e，行内用 e 会 NameError。这里用 e2。
+                    svc._log("monitor", "发送失败: " + repr(e2) + " client_state=" + str(getattr(ws, "client_state", None)))
+                    if getattr(ws, "client_state", None) == 2:
+                        _mon_state.pop(ws, None)
+            await asyncio.sleep(max(0.0, max(1, _mon_interval) - (time.time() - t0)))
+        except Exception as e:
+            # 推送循环不能因一次采样/发送崩掉：记到日志区，下一拍继续
+            svc._log("monitor", "推送循环异常: " + repr(e))
+            # 第 134 处根因取证（第 141 处自曝）：只写异常名看不出是哪一行 —— KeyError(9880)
+            # 查了半天，字面量 [9880] 不存在（只有 out[port]=… 与 .get(port)）。带上现场那一行。
+            import traceback as _tb
+            tail = [x for x in _tb.format_exc().split(chr(10)) if x.strip()]
+            svc._log("monitor", "现场: " + " | ".join(tail[-6:]))
+            await asyncio.sleep(1)
+
+
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket):
     await ws.accept()
@@ -355,7 +510,7 @@ async def websocket_endpoint(ws: WebSocket):
                     await ws.send_text(json.dumps({"type": "response", "text": "已停止。"}))
                     continue
 
-                from jarvis.main import _process_request, _Aborted
+                from jarvis.main import _process_request, _Aborted, event_log
                 loop = asyncio.get_event_loop()
                 try:
                     response = await loop.run_in_executor(
@@ -368,13 +523,41 @@ async def websocket_endpoint(ws: WebSocket):
                 except _Aborted:
                     await ws.send_text(json.dumps({"type": "response", "text": "已停止。"}))
                 except Exception as e:
-                    await ws.send_text(json.dumps({"type": "response", "text": f"Error: {e}"}))
+                    # The failure must land in the event ledger, not only on this
+                    # socket: /api/events and the 实时 panel are what a second tab,
+                    # the 2 s poller and a page reload read. WS-only meant the run
+                    # was invisible outside the tab that triggered it (HB-043,
+                    # records/2026-11-16-12-33-59.md round 1).
+                    text = f"Error: {e}"
+                    try:
+                        event_log.log("assistant", text, "web")
+                    except Exception:
+                        pass
+                    await ws.send_text(json.dumps({"type": "response", "text": text}))
 
             elif msg.get("type") == "interrupt":
                 from jarvis.main import abort_all
                 abort_all()
 
+            elif msg.get("type") == "monitor_config":
+                # 间隔前端可调（Q30-3：最低 1 s）；页面隐藏时前端设 30 s 省 CPU
+                iv = max(1, min(30, int(msg.get("interval", 5))))
+                global _mon_interval  # 第 105 处自曝：少了 global，赋值变局部变量，节拍永远停在 5
+                st = _mon_state.get(ws)
+                _mon_state[ws] = {"interval": iv,
+                                      "cursor": (st or {}).get("cursor", {})}
+                _mon_interval = min(v["interval"] for v in _mon_state.values())
+
     except WebSocketDisconnect:
+        if ws in _clients:
+            _clients.remove(ws)
+        _mon_state.pop(ws, None)
+    except WebSocketDisconnected:
+        _mon_state.pop(ws, None)  # 断连也要退出监控节拍（不留死客户端）
+        # 11:56 自曝（record_9.md 轮 21-23）：驱动断开后 `ws.receive_text()` 抛的是
+        # starlette 的 `WebSocketDisconnected`（「WebSocket is not connected. Need to call
+        # "accept" first.」），不是 `WebSocketDisconnect`，这条 catch 接不住，每条断连
+        # 都把栈刷进 ASGI 日志。接住它，断连不报错。
         if ws in _clients:
             _clients.remove(ws)
 
